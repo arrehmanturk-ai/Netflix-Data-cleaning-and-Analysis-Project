@@ -179,102 +179,6 @@ Open `Netflix_Data.sql` for standalone exploratory queries used during developme
 
 ---
 
-## 🔄 Pipeline — Layer by Layer
-
-### 🥉 Bronze Layer — Raw Ingestion
-
-The Python notebook bulk-loads the CSV into SQL Server with zero transformation:
-
-- **`NVARCHAR`** types used for all text fields to support international characters
-- **`fast_executemany=True`** for high-speed bulk inserts
-- **`if_exists='replace'`** — table is dropped and recreated fresh on each run
-- **`chunksize=1000`** — inserts 1,000 rows at a time to avoid memory issues
-
-```python
-df.to_sql(
-    name="Netflix_raw", con=engine, schema="dbo",
-    if_exists="replace", index=False,
-    chunksize=1000, dtype=sql_types
-)
-```
-
----
-
-### 🥈 Silver Layer — Cleaning & Normalization
-
-The SQL pipeline performs these transformations in sequence:
-
-**1. Normalize multi-value columns with `STRING_SPLIT`**
-
-Each comma-separated field (director, cast, country, genre) is exploded into its own normalized table:
-
-```sql
-SELECT show_id, TRIM(value) AS director
-INTO netflix_director
-FROM Netflix_raw
-CROSS APPLY STRING_SPLIT(director, ',')
-WHERE director IS NOT NULL;
-```
-
-**2. Infer missing country values from director history**
-
-If a title has no country, the pipeline looks up the director's known country from other titles they appear in:
-
-```sql
-INSERT INTO netflix_country
-SELECT nr.show_id, m.country
-FROM Netflix_raw nr
-INNER JOIN (
-    SELECT nd.director, nc.country
-    FROM netflix_country nc
-    INNER JOIN netflix_director nd ON nc.show_id = nd.show_id
-    GROUP BY nd.director, nc.country
-) m ON nr.director = m.director
-WHERE nr.country IS NULL;
-```
-
-**3. Fill remaining NULLs with `'Not Available'`**
-
-Applied to `director`, `cast`, and `country` normalized tables — ensures no NULLs propagate into Gold.
-
-**4. Deduplicate and create the cleaned `Netflix` main table**
-
-`ROW_NUMBER() OVER (PARTITION BY title, type)` removes exact duplicates. `date_added` is cast from its raw string format to a proper SQL `DATE`. A known dataset quirk — where `duration` is NULL but `rating` holds the value — is handled with a `CASE` expression:
-
-```sql
-WITH cte AS (
-    SELECT *, ROW_NUMBER() OVER (PARTITION BY title, type ORDER BY show_id) AS rn
-    FROM Netflix_raw
-)
-SELECT show_id, type, title,
-    TRY_CAST(date_added AS DATE) AS date_added,
-    release_year, rating,
-    CASE WHEN duration IS NULL THEN rating ELSE duration END AS duration,
-    description
-INTO Netflix
-FROM cte WHERE rn = 1;
-```
-
-**5. Performance indexes**
-
-Seven indexes are created on the most frequently joined and filtered columns across all Silver tables.
-
----
-
-### 🥇 Gold Layer — Analytics-Ready Tables
-
-Five pre-aggregated tables are materialized for BI tools and dashboards:
-
-| Gold Table | Description |
-|------------|-------------|
-| `gold_director_summary` | Movies, TV shows, countries worked in, career span — per director |
-| `gold_country_analysis` | Total content, movie/show split, avg movie duration — per country |
-| `gold_genre_metrics` | Content counts, avg duration, release year range — per genre |
-| `gold_yearly_trends` | Content added per year broken down by type, with avg duration |
-| `gold_cast_popularity` | Total appearances, movie/show split, career span — per actor |
-
----
-
 ## 🗃️ Database Schema
 
 ```
@@ -298,18 +202,6 @@ Views:
 └── vw_top_content        (top 100 titles by cast size)
 ```
 
----
-
-## 📈 Gold Tables & Views
-
-### `vw_netflix_complete`
-A fully denormalized view that rejoins all Silver tables — designed for reporting tools like Power BI or Tableau. Returns one row per title with directors, cast, countries, and genres aggregated back into strings using `STRING_AGG`.
-
-### `vw_top_content`
-Top 100 titles ranked by cast size, with genre, director count, and country count per title — useful for identifying high-production-value content.
-
----
-
 ## 🔍 Analytical Queries
 
 Seven business questions are answered in both SQL files:
@@ -323,62 +215,6 @@ Seven business questions are answered in both SQL files:
 | **Q5** | Which directors have made both Horror and Comedy movies? |
 | **Q6** | Categorize all movies as Epic (>150 min), Short Film (<30 min), or Standard |
 | **Q7** | How many Movies and TV Shows were added to Netflix each year? |
-
-### Sample — Q1: Directors with Movies + TV Shows
-
-```
-director              movies    tv_shows
---------------------  -------   --------
-Jan Suter             2         1
-Raúl Campos           2         1
-Marcus Raboy          1         1
-```
-
-### Sample — Q4: Average Duration by Genre
-
-```
-genre                          avg_duration_minutes    movie_count
------------------------------  --------------------    -----------
-Classic Movies                 110                     1
-Dramas                         100                     384
-Action & Adventure             99                      321
-```
-
-### Sample — Q7: Yearly Content Growth
-
-```
-year    type        content_count
-------  ----------  -------------
-2021    Movie       632
-2021    TV Show     320
-2020    Movie       514
-2020    TV Show     291
-```
-
----
-
-## ✅ Data Quality
-
-A built-in validation query compares Bronze vs Silver layer counts side by side:
-
-```sql
-SELECT 'Bronze Layer' AS layer, COUNT(*) AS total_records,
-    SUM(CASE WHEN director IS NULL THEN 1 ELSE 0 END) AS null_directors,
-    SUM(CASE WHEN cast IS NULL THEN 1 ELSE 0 END) AS null_cast,
-    SUM(CASE WHEN country IS NULL THEN 1 ELSE 0 END) AS null_countries
-FROM Netflix_raw
-UNION ALL
-SELECT 'Silver Layer', COUNT(*), 0, 0, 0
-FROM Netflix;
-```
-
-| Metric | Bronze | Silver |
-|--------|--------|--------|
-| Total records | 8,807 | ~8,790 (duplicates removed) |
-| NULL directors | 2,634 | 0 — filled as `Not Available` |
-| NULL cast | 825 | 0 — filled as `Not Available` |
-| NULL countries | 831 | 0 — inferred from director or `Not Available` |
-| NULL date_added | 10 | Preserved, excluded from date-based queries |
 
 ---
 
